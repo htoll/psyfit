@@ -5,7 +5,7 @@ Main features
 * Upload .dm3 or .emd (Velox HDF5) images.
 * RAPID TUNING: Auto-extracts high-contrast ROI for instant parameter feedback.
 * CV Segmentation: Uses Otsu thresholding, Distance Transforms, and Watershed for ultra-fast shape detection.
-* Size-distribution histograms with Gaussian fits, SD, and n.
+* Size-distribution histograms with main-peak Gaussian fits (fragments / clumps set aside), SD, and n.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import os
 import textwrap
 import re
 import json
+import math
 import tempfile
 import warnings
 from dataclasses import dataclass
@@ -745,16 +746,80 @@ def run_batch_analysis(file_data: List[Tuple[bytes, str]], shape_type: str, para
 # ═══════════════════════════════════════════════════════════════════════════
 # Histograms
 # ═══════════════════════════════════════════════════════════════════════════
-def _fit_gaussians(
+# Main-peak fitting. Segmentation always leaves a minority of mis-sized objects: fragments cut
+# off by the watershed (too small) and touching particles merged into one clump (too big). One
+# Gaussian fit to everything is dragged and broadened by them, so instead the data is modelled
+# as a GMM with a few spare components free to soak up those populations (component count
+# chosen by BIC), and only the most populous component(s) are reported as the real particles.
+FIT_MAX_EXTRA_COMPONENTS = 3     # spare components available for fragments / clumps
+FIT_MIN_PTS_PER_COMPONENT = 10   # never let BIC try more components than the data supports
+FIT_CLIP_K = 2.5                 # main-peak refinement window: μ ± K·σ
+_FIT_CLIP_INSIDE = math.erf(FIT_CLIP_K / math.sqrt(2.0))          # P(|z| ≤ K)
+# SD of a unit normal truncated to ±K, used to undo the shrinkage the clip window causes.
+_FIT_CLIP_SD_CORR = math.sqrt(
+    1.0 - 2.0 * FIT_CLIP_K * math.exp(-0.5 * FIT_CLIP_K ** 2) / math.sqrt(2.0 * math.pi) / _FIT_CLIP_INSIDE)
+
+
+def _bic_gmm(values: np.ndarray, n_min: int) -> GaussianMixture:
+    """GaussianMixture with between ``n_min`` and ``n_min + FIT_MAX_EXTRA_COMPONENTS``
+    components, picking the count with the lowest BIC (capped by sample size)."""
+    x = values.reshape(-1, 1)
+    n_max = max(n_min, min(n_min + FIT_MAX_EXTRA_COMPONENTS, len(values) // FIT_MIN_PTS_PER_COMPONENT))
+    # Measurements are often quantised (pixel-derived), which lets a GMM put a near-zero-width
+    # spike on one repeated value. Flooring each component's variance at the data's value step
+    # stops that from looking like a "peak".
+    uniq = np.unique(values)
+    step = float(np.median(np.diff(uniq))) if uniq.size > 1 else 0.0
+    reg = max(1e-6, step ** 2)
+    best, best_bic = None, np.inf
+    for k in range(n_min, n_max + 1):
+        g = GaussianMixture(n_components=k, random_state=42, reg_covar=reg).fit(x)
+        bic = g.bic(x)
+        if bic < best_bic:
+            best, best_bic = g, bic
+    return best
+
+
+def _refine_main_peak(values: np.ndarray, mu: float, sd: float) -> Tuple[float, float, Optional[float]]:
+    """Iteratively re-fit one Gaussian to the data inside μ ± K·σ (σ corrected for the
+    truncation) starting from a GMM seed. This fixes the seed when the GMM has carved a skewed
+    main peak into two pieces, while still excluding fragments/clumps a few σ away.
+    Returns ``(mu, sd, weight)``; weight is ``None`` when refinement failed and the seed stands."""
+    mu0, sd0 = mu, sd
+    for _ in range(50):
+        sub = values[np.abs(values - mu) <= FIT_CLIP_K * sd]
+        if sub.size < 3:
+            return mu0, sd0, None
+        new_mu, new_sd = float(np.mean(sub)), float(np.std(sub)) / _FIT_CLIP_SD_CORR
+        if new_sd <= 0:
+            return mu0, sd0, None
+        done = abs(new_mu - mu) <= 1e-6 * sd and abs(new_sd - sd) <= 1e-6 * sd
+        mu, sd = new_mu, new_sd
+        if done:
+            break
+    # A window that has run away into a broad background is no longer the seed's peak.
+    if sd > 3.0 * sd0 or abs(mu - mu0) > 2.0 * sd0:
+        return mu0, sd0, None
+    n_in = int(np.count_nonzero(np.abs(values - mu) <= FIT_CLIP_K * sd))
+    return mu, sd, min(1.0, n_in / values.size / _FIT_CLIP_INSIDE)
+
+
+def _fit_components(
     values: np.ndarray, n_components: int, mu_ranges: Optional[List[Tuple[float, float]]],
-) -> Tuple[list, list, list, str]:
-    """Return ``(mus, stds, weights, method)`` sorted by mean.
+) -> Tuple[list, list, list, str, List[Tuple[float, float, float]]]:
+    """Return ``(mus, stds, weights, method, rejected)``; the first three sorted by mean.
 
     When ``mu_ranges`` (one (lo, hi) window per component) is supplied for a multi-component
     fit, each component's mean is *constrained* to its window by fitting an independent
-    Gaussian to the data inside it, guaranteeing each μ lands in its range. Otherwise a
-    standard ``n_components`` GaussianMixture is fit.
+    Gaussian to the data inside it, guaranteeing each μ lands in its range.
+
+    Otherwise a BIC-selected GMM with up to ``FIT_MAX_EXTRA_COMPONENTS`` spare components is
+    fit and the ``n_components`` components with the largest weights (most particles) are
+    kept as the real population; the rest are treated as fragments/clumps and returned in
+    ``rejected`` as ``(mu, sd, weight)``. For a single peak the kept component is then refined
+    by a σ-clipped fit (see ``_refine_main_peak``). ``weights`` are fractions of all fit values.
     """
+    values = np.asarray(values, dtype=float)
     n_fit = len(values)
     if (n_components >= 2 and mu_ranges and len(mu_ranges) == n_components):
         comps = []
@@ -765,16 +830,44 @@ def _fit_gaussians(
         if len(comps) == n_components:
             comps.sort(key=lambda c: c[0])
             return ([c[0] for c in comps], [c[1] for c in comps], [c[2] for c in comps],
-                    f"{n_components}-component GMM (range-constrained)")
-    if n_fit >= 3 * n_components:
-        gmm = GaussianMixture(n_components=n_components, random_state=42).fit(values.reshape(-1, 1))
-        order = np.argsort(gmm.means_.flatten())
-        mus = gmm.means_.flatten()[order].tolist()
-        stds = np.sqrt(gmm.covariances_.flatten())[order].tolist()
-        weights = gmm.weights_.flatten()[order].tolist()
-        method = "Gaussian fit" if n_components == 1 else f"{n_components}-component GMM"
-        return mus, stds, weights, method
-    return [], [], [], ""
+                    f"{n_components}-component GMM (range-constrained)", [])
+    if n_fit < 3 * n_components:
+        return [], [], [], "", []
+
+    gmm = _bic_gmm(values, n_components)
+    comps = list(zip(gmm.means_.flatten().tolist(),
+                     np.sqrt(gmm.covariances_.flatten()).tolist(),
+                     gmm.weights_.flatten().tolist()))
+    comps.sort(key=lambda c: c[2], reverse=True)          # most populous first
+    kept, rejected = comps[:n_components], comps[n_components:]
+
+    if n_components == 1:
+        mu, sd, w = _refine_main_peak(values, kept[0][0], kept[0][1])
+        kept = [(mu, sd, kept[0][2] if w is None else w)]
+        method = f"main-peak Gaussian ({kept[0][2]:.0%} of n)"
+    else:
+        method = f"{n_components}-component GMM"
+        if rejected:
+            method += f" (top {n_components} of {len(comps)})"
+
+    kept.sort(key=lambda c: c[0])
+    return ([c[0] for c in kept], [c[1] for c in kept], [c[2] for c in kept], method, rejected)
+
+
+def _fit_gaussians(
+    values: np.ndarray, n_components: int, mu_ranges: Optional[List[Tuple[float, float]]],
+) -> Tuple[list, list, list, str]:
+    """``(mus, stds, weights, method)`` from ``_fit_components``, without the rejected list."""
+    return _fit_components(values, n_components, mu_ranges)[:4]
+
+
+def _main_peak_mean_sd(values: np.ndarray) -> Tuple[float, float]:
+    """μ and σ of the main (most populous) Gaussian peak in ``values`` — the same fit the
+    single-peak histograms draw — falling back to the plain mean/SD when there are too few
+    values to fit."""
+    v = np.asarray(values, dtype=float)
+    mus, stds, _, _ = _fit_gaussians(v, 1, None)
+    return (float(mus[0]), float(stds[0])) if mus else _mean_sd(v)
 
 # When a fit min/max crops the data, the visible x-axis is padded by this fraction of the
 # (max − min) fit span on each side, so a narrow distribution isn't awkwardly zoomed in.
@@ -820,9 +913,14 @@ def _plot_hist_on_ax(
         _, bins, _ = ax.hist(vis_values, bins=40, range=(vis_min, vis_max), color='steelblue', edgecolor='black', alpha=0.6)
         bw = float(bins[1] - bins[0]) if len(bins) > 1 else 1.0
 
-        mus, stds, weights, method = _fit_gaussians(fit_values, n_components, mu_ranges)
+        mus, stds, weights, method, rejected = _fit_components(fit_values, n_components, mu_ranges)
         if mus:
             x = np.linspace(vis_min, vis_max, 300)
+            # Components set aside as fragments/clumps: drawn faintly so it's visible what was
+            # excluded, but they don't feed μ/σ.
+            for r_mu, r_sd, r_w in rejected:
+                r_pdf = r_w * np.exp(-0.5 * ((x - r_mu) / r_sd) ** 2) / (r_sd * np.sqrt(2 * np.pi))
+                ax.plot(x, r_pdf * n_fit * bw, ':', color='0.5', linewidth=1.0)
             total = np.zeros_like(x)
             for i in range(len(mus)):
                 comp = weights[i] * np.exp(-0.5 * ((x - mus[i]) / stds[i]) ** 2) / (stds[i] * np.sqrt(2 * np.pi))
@@ -2630,14 +2728,14 @@ def run() -> None:
                                 f"Only {d_crop.size} sphere(s) in the selected range (< {MIN_SHAPE_COUNT}); "
                                 "d_eff is reported directly as the mean diameter but may be unreliable."
                             )
-                        mean_d, sd_d = _mean_sd(d_crop)
+                        mean_d, sd_d = _main_peak_mean_sd(d_crop)
                         r_eff, r_eff_sd = reff_with_sd(lambda x: (np.pi / 6.0) * x[0] ** 3, [(mean_d, sd_d)])
                         # Sphere surface area S = π·D².
                         area, area_sd = measure_with_sd(lambda x: np.pi * x[0] ** 2, [(mean_d, sd_d)])
                         st.metric(
                             label="Effective Diameter (d_eff)",
                             value=f"{2 * r_eff:.2f} ± {2 * r_eff_sd:.2f} {unit_full}",
-                            help=f"d_eff = mean diameter, n = {d_crop.size} in selected range. ± is 1 SD.",
+                            help=f"d_eff = main-peak μ of the diameter fit (n = {d_crop.size} in selected range). ± is that peak's σ.",
                         )
                         summary_export_ui(
                             shape_type,
@@ -2778,11 +2876,11 @@ def run() -> None:
                     if hex_projections == HEX_PROJ_RECT:
                         notes.append(RECT_ONLY_NOTE)
                     if w_crop.size > 0:
-                        mean_w, sd_w = _mean_sd(w_crop)
+                        mean_w, sd_w = _main_peak_mean_sd(w_crop)
                         if w_crop.size < MIN_SHAPE_COUNT:
                             notes.append(f"Only {w_crop.size} face-on hexagon(s) (< {MIN_SHAPE_COUNT}); the width sample is small and d_eff may be unreliable.")
                     elif rw_crop.size > 0:
-                        mean_w, sd_w = _mean_sd(rw_crop)
+                        mean_w, sd_w = _main_peak_mean_sd(rw_crop)
                         if hex_projections != HEX_PROJ_RECT:
                             notes.append(f"No face-on hexagons found; width taken from the {rw_crop.size} side-on rectangle short side(s), assuming it equals the hexagon vertex-to-vertex width.")
                     else:
@@ -2793,7 +2891,7 @@ def run() -> None:
                     # H in as a second, independent dimension would double-count W's spread).
                     hw_ratio = None
                     if h_crop.size > 0:
-                        mean_h, sd_h = _mean_sd(h_crop)
+                        mean_h, sd_h = _main_peak_mean_sd(h_crop)
                         if h_crop.size < MIN_SHAPE_COUNT:
                             notes.append(f"Only {h_crop.size} side-on rectangle(s) (< {MIN_SHAPE_COUNT}); the height sample is small and d_eff may be unreliable.")
                     elif np.isfinite(mean_w):
@@ -2824,7 +2922,7 @@ def run() -> None:
                         st.metric(
                             label="Effective Diameter (d_eff)",
                             value=f"{2 * r_eff:.2f} ± {2 * r_eff_sd:.2f} {unit_full}",
-                            help=(f"Mean width = {mean_w:.2f}, {'assumed' if hw_ratio is not None else 'mean'} height = "
+                            help=(f"Main-peak width = {mean_w:.2f}, {'assumed' if hw_ratio is not None else 'main-peak'} height = "
                                   f"{mean_h:.2f} {unit_full}. V = (3√3/8)·W²·H (vertex-to-vertex W); ± is 1 SD."),
                         )
                         summary_export_ui(
@@ -2851,14 +2949,14 @@ def run() -> None:
                                 f"Only {s_crop.size} cube(s) in the selected range (< {MIN_SHAPE_COUNT}); "
                                 "d_eff assumes a regular cube (V = s³) but may be unreliable."
                             )
-                        mean_s, sd_s = _mean_sd(s_crop)
+                        mean_s, sd_s = _main_peak_mean_sd(s_crop)
                         r_eff, r_eff_sd = reff_with_sd(lambda x: x[0] ** 3, [(mean_s, sd_s)])
                         # Cube surface area S = 6·s².
                         area, area_sd = measure_with_sd(lambda x: 6.0 * x[0] ** 2, [(mean_s, sd_s)])
                         st.metric(
                             label="Effective Diameter (d_eff)",
                             value=f"{2 * r_eff:.2f} ± {2 * r_eff_sd:.2f} {unit_full}",
-                            help=f"V = s³ with mean side = {mean_s:.2f} {unit_full}, n = {s_crop.size}. ± is 1 SD.",
+                            help=f"V = s³ with main-peak side = {mean_s:.2f} {unit_full} (n = {s_crop.size} in range). ± is 1 SD.",
                         )
                         summary_export_ui(
                             shape_type,
@@ -2964,7 +3062,7 @@ def run() -> None:
                     _download_row(fig_w, f"{prefix}_tictac_width")
 
                     notes = []
-                    W_dim, sd_W = _mean_sd(w_crop)
+                    W_dim, sd_W = _main_peak_mean_sd(w_crop)
                     if w_crop.size < MIN_SHAPE_COUNT:
                         notes.append(f"Only {w_crop.size} tic-tac(s) in the selected width range (< {MIN_SHAPE_COUNT}); d_eff may be unreliable.")
 
@@ -2983,7 +3081,7 @@ def run() -> None:
                         st.pyplot(fig_b, use_container_width=True)
                         _download_row(fig_b, f"{prefix}_tictac_body")
                         if body_crop.size > 0:
-                            mean_body, sd_body = _mean_sd(body_crop)
+                            mean_body, sd_body = _main_peak_mean_sd(body_crop)
                             hist_specs.append({"values": all_body, "title": "Tic Tac body length",
                                                "fit_min": blmin, "fit_max": blmax,
                                                "keys": ["tic_tac_body_length"]})
@@ -3000,7 +3098,7 @@ def run() -> None:
                                            "fit_min": mjmin, "fit_max": mjmax,
                                            "keys": ["tic_tac_major"]})
 
-                    mean_cap, sd_cap = _mean_sd(all_cap) if all_cap.size > 0 else (0.0, 0.0)
+                    mean_cap, sd_cap = _main_peak_mean_sd(all_cap) if all_cap.size > 0 else (0.0, 0.0)
 
                     # r_eff from the stadium volume with T = W: (3√3/8)·W²·L_body + (π/3)·W²·d.
                     # W enters once (x[0]) rather than as two independent dims, so its SD
