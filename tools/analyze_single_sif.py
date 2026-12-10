@@ -147,19 +147,19 @@ def run():
     if mcl_toggle:
         region = "all"
 
-    # --- Custom ROI: draw on the first file, one ROI applied to all files ---
+    # --- Custom ROI: draw on any uploaded file (or type the coordinates); the
+    # one ROI is applied to all files and remembered for the next set. ---
     custom_roi = None
     if region == "Custom" and uploaded_files:
         st.subheader("Custom region")
-        _roi_name, ref_img = roi_tool.read_first_sif_raw(uploaded_files)
-        if ref_img is None:
-            st.warning("Could not read the first file to draw an ROI.")
-        else:
-            custom_roi = roi_tool.draw_roi(
-                ref_img, key="wf_roi", cmap=cmap, log=normalization,
-            )
-            if custom_roi is None:
-                st.info("Draw a rectangle above, then click Analyze.")
+        uploads_by_name = {f.name: f for f in uploaded_files}
+        custom_roi = roi_tool.roi_picker(
+            list(uploads_by_name),
+            lambda name: roi_tool.read_uploaded_sif_raw(uploads_by_name[name]),
+            key="wf_roi", cmap=cmap, log=normalization,
+        )
+        if custom_roi is None:
+            st.info("Draw a rectangle or enter its coordinates above, then click Analyze.")
 
     brightness_col, hist_col = st.columns([3, 1])
     mime_map = {"svg": "image/svg+xml", "png": "image/png", "jpeg": "image/jpeg"}

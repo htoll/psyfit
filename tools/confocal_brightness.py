@@ -281,24 +281,27 @@ def run():
         st.markdown("---")
         use_custom_roi = st.checkbox(
             "Custom region (draw ROI)", value=False,
-            help="Restrict detection to a rectangle you draw on the first file; "
-                 "the ROI coordinates are saved into the exported CSV.",
+            help="Restrict detection to a rectangle you draw on any uploaded "
+                 "file or type in as coordinates. It is remembered for your "
+                 "next set of files, and the ROI coordinates are saved into "
+                 "the exported CSV.",
         )
 
-    # --- Custom ROI: draw on the first uploaded file, applied to all files ---
+    # --- Custom ROI: draw on any uploaded file (or type the coordinates); the
+    # one ROI is applied to all files and remembered for the next set. ---
     custom_roi = None
     if uploaded_files and use_custom_roi:
         st.subheader("Custom region")
-        ref_img = read_image(uploaded_files[0])
-        if ref_img is None:
-            st.warning("Could not read the first file to draw an ROI.")
-        else:
-            custom_roi = roi_tool.draw_roi(
-                ref_img, key="confocal_roi", cmap=cmap, log=log_scale,
-            )
-            if custom_roi is None:
-                st.info("Draw a rectangle above to run the analysis inside it.")
-                return
+        uploads_by_name = {f.name: f for f in uploaded_files}
+        custom_roi = roi_tool.roi_picker(
+            list(uploads_by_name),
+            lambda name: read_image(uploads_by_name[name]),
+            key="confocal_roi", cmap=cmap, log=log_scale,
+        )
+        if custom_roi is None:
+            st.info("Draw a rectangle or enter its coordinates above to run "
+                    "the analysis inside it.")
+            return
 
     # --- Main Processing ---
     if uploaded_files:
