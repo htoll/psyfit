@@ -10,6 +10,7 @@ scikit-learn
 pybaselines
 psutil  # server memory monitoring + process priority
 numpy<2
+pyarrow<26  # pyarrow 26+ refuses to import with NumPy 1.x; remove together with numpy<2
 
 # --- Image Processing ---
 scikit-image
