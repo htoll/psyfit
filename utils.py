@@ -130,7 +130,15 @@ def file_uploader_with_clear(label, *, key, clear_label="Clear all",
 
 
 def integrate_sif(sif, threshold=1, region='all', signal='UCNP', pix_size_um = 0.1, sig_threshold = 0.3, min_distance = 5, roi=None,
-                  crowded=False):
+                  crowded=False, threshold_roi=None):
+    """Detect and fit the PSFs in one .sif frame, cropped to ``region`` or ``roi``.
+
+    The peak cut-off is ``mean + threshold * std`` of the smoothed crop, so it
+    depends on how much dark surround the crop holds. ``threshold_roi`` (slice
+    bounds ``(row0, row1, col0, col1)`` into the full frame) sets it from that
+    box instead, which lets a caller move or resize the analysed crop without
+    changing how sensitive the detection is.
+    """
     image_data, metadata = sif_parser.np_open(sif, ignore_corrupt=True)
     image_data = image_data[0]  # (H, W)
 
@@ -147,6 +155,7 @@ def integrate_sif(sif, threshold=1, region='all', signal='UCNP', pix_size_um = 0
     radius_pix_fine = int(radius_um_fine / pix_size_um)
 
     # --- Crop image if region specified ---
+    full_image_cps = image_data_cps
     region = str(region)
     if roi is not None:
         # User-drawn rectangular ROI (raw-array slice bounds); overrides region.
@@ -169,7 +178,11 @@ def integrate_sif(sif, threshold=1, region='all', signal='UCNP', pix_size_um = 0
 
     # --- Detect peaks ---
     smoothed_image = gaussian_filter(image_data_cps, sigma=1)
-    threshold_abs = np.mean(smoothed_image) + threshold * np.std(smoothed_image)
+    threshold_stats = smoothed_image
+    if threshold_roi is not None:
+        t_row0, t_row1, t_col0, t_col1 = threshold_roi
+        threshold_stats = gaussian_filter(full_image_cps[t_row0:t_row1, t_col0:t_col1], sigma=1)
+    threshold_abs = np.mean(threshold_stats) + threshold * np.std(threshold_stats)
 
     if signal == 'UCNP':
         coords = peak_local_max(smoothed_image, min_distance=min_distance, threshold_abs=threshold_abs)

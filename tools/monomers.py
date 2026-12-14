@@ -14,6 +14,7 @@ from utils import (plot_brightness, plot_histogram, fit_brightness_gmm, HWT_aest
                    particle_peak_values, auto_display_vmax)
 from tools.process_files import process_files
 from tools import roi as roi_tool
+from tools import aperture as aperture_tool
 
 CATEGORY_ORDER = ["Monomers", "Dimers", "Trimers", "Multimers"]
 CATEGORY_COLORS = {
@@ -724,7 +725,8 @@ def plot_monomer_brightness(
 
 
 @st.cache_data(show_spinner=False)
-def _process_files_cached(saved_records, region, threshold, signal, pix_size_um=0.1, sig_threshold=0.3, min_distance=5, roi=None):
+def _process_files_cached(saved_records, region, threshold, signal, pix_size_um=0.1, sig_threshold=0.3, min_distance=5, roi=None,
+                          circle=None, threshold_roi=None):
     class _FakeUpload:
         def __init__(self, name, path):
             self.name = name
@@ -739,7 +741,7 @@ def _process_files_cached(saved_records, region, threshold, signal, pix_size_um=
         raise RuntimeError("process_files.__wrapped__ not found; cannot bypass Streamlit cache.")
 
     # FORWARD the parameters to process_files.__wrapped__
-    return pf(
+    processed_data, combined_df = pf(
         uploads,
         region=region,
         threshold=threshold,
@@ -748,7 +750,25 @@ def _process_files_cached(saved_records, region, threshold, signal, pix_size_um=
         sig_threshold=sig_threshold,
         min_distance=min_distance,
         roi=roi,
+        threshold_roi=threshold_roi,
     )
+    # A fitted aperture is round but the crop is its bounding box: drop what
+    # was detected in the corners (the dispersed channel reaches into one).
+    if circle is not None:
+        processed_data, combined_df = aperture_tool.keep_inside(processed_data, circle)
+    return processed_data, combined_df
+
+
+@st.cache_data(show_spinner=False)
+def _locate_aperture_cached(saved_records):
+    """Where the aperture sits on these files (see tools/aperture.py)."""
+    frames = []
+    for _name, path in saved_records:
+        try:
+            frames.append(roi_tool.read_sif_raw_from_path(path))
+        except Exception:
+            continue  # unreadable here means process_files reports it too
+    return aperture_tool.locate(frames)
 
 
 def run():
@@ -765,6 +785,7 @@ def run():
         "mono_signal": "UCNP",
         "mono_min_distance": 5,
         "mono_region_label": "Blue",
+        "mono_nikon_region": aperture_tool.FIT_APERTURE,
         "mono_use_roi": False,
         "mono_objective_mag": 60,
         "mono_dilution": "1E3",
@@ -805,6 +826,10 @@ def run():
     threshold = None
     signal = None
     region = None
+    # Nikon only: where the aperture is on these files, and the region fitted
+    # to it (None = the fixed corner is in use).
+    aperture_info = None
+    aperture_fit = None
 
     with st.sidebar:
         uploaded_files = file_uploader_with_clear(
@@ -955,8 +980,15 @@ def run():
                 )
                 region = mcl_region_map[region_label]
             else:
-                # Nikon / Mr Beam: no quadrant selection; fixed Mr Beam crop.
+                # Nikon / Mr Beam: one imaging aperture, no quadrants. Its
+                # position drifts between sessions, so by default it is found
+                # on the data; "Mr Beam" is the old fixed crop, kept as the
+                # fallback.
                 region = "Mr Beam"
+                st.selectbox(
+                    "Region", options=aperture_tool.REGION_MODES,
+                    help=aperture_tool.REGION_HELP, key="mono_nikon_region",
+                )
 
             use_custom_roi = st.checkbox(
                 "Custom region (draw ROI)",
@@ -1042,6 +1074,14 @@ def run():
             # region. If enabled but not yet drawn, hold off until it exists.
             custom_roi = (st.session_state.get("monomers_roi")
                           if use_custom_roi else None)
+            # Nikon: locate the aperture on all the files together and analyse
+            # inside it. A drawn custom ROI takes over from it.
+            if microscope != "MCL" and not use_custom_roi:
+                with st.spinner("Locating aperture..."):
+                    aperture_info = _locate_aperture_cached(saved_records)
+                aperture_fit = aperture_tool.region_for(
+                    aperture_info, st.session_state["mono_nikon_region"])
+            fit = aperture_fit or {}
             if use_custom_roi and custom_roi is None:
                 st.session_state.processed = None
             else:
@@ -1053,7 +1093,9 @@ def run():
                         signal=signal,
                         pix_size_um=pix_size_um,
                         min_distance=min_distance,
-                        roi=custom_roi,
+                        roi=custom_roi if use_custom_roi else fit.get("roi"),
+                        circle=fit.get("circle"),
+                        threshold_roi=fit.get("threshold_roi"),
                     )
                 st.session_state.processed = (processed_data, combined_df)
 
@@ -1113,13 +1155,32 @@ def run():
             if active_roi is None:
                 st.info("Draw a rectangle above to run the analysis inside it.")
 
+    # REGION CHECK (Nikon): where the aperture was found, what is analysed, and
+    # a picture of all the files summed to check it against.
+    aperture_roi = aperture_fit["roi"] if aperture_fit else None
+    stack_aperture = aperture_fit["aperture"] if aperture_fit else None
+    if aperture_info is not None:
+        aperture_tool.render_region_check(
+            aperture_info, st.session_state["mono_nikon_region"],
+            pix_size_um=st.session_state.get("pix_size_um"),
+            processed=(st.session_state.processed[0]
+                       if st.session_state.get("processed") else None),
+            fit=aperture_fit, key="monomers_region_check",
+            fallback_hint="If it cuts particles off, tick **Custom region** "
+                          "and draw one.",
+        )
+
     # DISPLAY
     if not st.session_state.get("processed"):
         st.info("Upload one or more .sif files in the sidebar to begin.")
 
     if st.session_state.get("processed"):
         processed_data, combined_df = st.session_state.processed
-        roi_tool.stamp_roi(combined_df, active_roi)
+        # x_pix / y_pix are relative to the crop, so the CSV records where the
+        # crop was: the drawn ROI, or the box around the fitted aperture.
+        roi_tool.stamp_roi(combined_df, active_roi if active_roi is not None else aperture_roi)
+        if stack_aperture is not None:
+            aperture_tool.stamp(combined_df, aperture_info["ap"])
         if combined_df is not None and not combined_df.empty:
             st.download_button(
                 "Download data (CSV)",
@@ -1146,7 +1207,10 @@ def run():
         # 20 µm minimum diameter. If the fit fails, fall back to a circle
         # inscribed in the region (not the full square crop). Skipped for the
         # 'custom' region (not a full circular aperture).
-        aperture = aperture_or_inscribed(image_data_cps, region, pix)
+        # On the Nikon the aperture fitted on all the files together (one
+        # circle, one area) replaces the per-image fit.
+        aperture = (stack_aperture if stack_aperture is not None
+                    else aperture_or_inscribed(image_data_cps, region, pix))
 
         top_left, top_right = st.columns(2)
         fig_pie = None
@@ -1328,13 +1392,16 @@ def run():
             # that turns particle counts into a concentration. Fit per image so
             # MCL (60×) and Nikon (100×) automatically get their true, different
             # fields of view (differing in both pixel size and pixel count).
-            _areas = [
-                a for a in (
-                    aperture_area_um2(processed[nm].get("image"), region, pix)
-                    for nm in processed.keys()
-                )
-                if a and np.isfinite(a) and a > 0
-            ]
+            if stack_aperture is not None:
+                _areas = [stack_aperture["area_px"] * pix ** 2] * len(processed)
+            else:
+                _areas = [
+                    a for a in (
+                        aperture_area_um2(processed[nm].get("image"), region, pix)
+                        for nm in processed.keys()
+                    )
+                    if a and np.isfinite(a) and a > 0
+                ]
             mean_area_um2 = float(np.mean(_areas)) if _areas else None
 
             # ---------------- Row 2: pie · PSF counts · concentration ------
@@ -1460,7 +1527,8 @@ def run():
                 summ_df = best.get("df")
 
                 ppv_sd = float(np.std(counts, ddof=1)) if len(counts) > 1 else 0.0
-                summ_ap = aperture_or_inscribed(summ_img, region, pix)
+                summ_ap = (stack_aperture if stack_aperture is not None
+                           else aperture_or_inscribed(summ_img, region, pix))
 
                 spb = st.session_state.get("single_ucnp_brightness")
                 dilution = st.session_state.get("dilution")

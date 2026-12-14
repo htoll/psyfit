@@ -14,6 +14,7 @@ import sys
 
 import utils
 from tools import roi as roi_tool
+from tools import aperture as aperture_tool
 
 
 import sif_parser
@@ -39,7 +40,8 @@ SPEC_NPTS = 100     # samples across the window
 #     _process_files_external = None
 
 # --- Helpers ---
-def _process_files(uploaded_files, region="Mr Beam", threshold=1, signal="UCNP", pix_size_um=0.107, sig_threshold=0.3):
+def _process_files(uploaded_files, region="Mr Beam", threshold=1, signal="UCNP", pix_size_um=0.107, sig_threshold=0.3,
+                   roi=None, threshold_roi=None):
     processed_data: Dict[str, Dict[str, object]] = {}
     all_dfs = []
     temp_dir = Path(tempfile.gettempdir()) / "spec_temp"
@@ -56,6 +58,8 @@ def _process_files(uploaded_files, region="Mr Beam", threshold=1, signal="UCNP",
                 signal=signal,
                 pix_size_um=pix_size_um,
                 sig_threshold=sig_threshold,
+                roi=roi,
+                threshold_roi=threshold_roi,
             )
             processed_data[uf.name] = {"df": df, "image": image_data_cps}
             all_dfs.append(df)
@@ -91,6 +95,17 @@ def just_read_in(uploaded_files):
             st.error(f"Error reading in {uf.name}: {e}")
 
     return full_frames
+
+@st.cache_data(show_spinner=False)
+def _locate_aperture_cached(file_keys, _full_frames):
+    """Where the aperture sits on these files (see tools/aperture.py).
+
+    ``file_keys`` identifies the uploads for the cache; the frames themselves
+    are not hashed. just_read_in() flips them for display and the aperture
+    module works on raw frames, so they are flipped back here.
+    """
+    return aperture_tool.locate([np.flipud(f) for f in _full_frames])
+
 
 # def read_in_calibration(date, folder = "G:/Shared drives/SamPengLab/Alev_Studenikina/Multicolor/Heterogeneity/Calibration data/"):
 #     import pickle as pkl
@@ -293,8 +308,14 @@ def _interp_tier(interp, max_raw, x, y):
     return raw, rel, _tier_for_relative(rel)
 
 
-def _build_filtered_coords(df, calibration, no_dim, remove_overlapping, left_edge_cutoff, roi=None):
+def _build_filtered_coords(df, calibration, no_dim, remove_overlapping, left_edge_cutoff, roi=None,
+                           crop_origin=(0, aperture_tool.FIXED_CROP_PX)):
     """Map localized particles to plotting coords and apply quality filters.
+
+    ``crop_origin`` places the crop the particles were localized in on the
+    displayed (flipped) frame: ``(col0, H - row0)`` for a crop starting at raw
+    row ``row0`` and column ``col0`` of a frame ``H`` rows tall. The default is
+    the fixed corner crop.
 
     Returns ``{particle_id: [x_pix, y_pix]}`` for the particles that survive,
     using the SAME geometry get_spectrum() uses so the filters actually reflect
@@ -313,7 +334,7 @@ def _build_filtered_coords(df, calibration, no_dim, remove_overlapping, left_edg
     for i, (_, row) in enumerate(df.iterrows()):
         x = row["x_um"] / PIX_SIZE_UM
         y = row["y_um"] / PIX_SIZE_UM
-        coords[i] = [x, 280 - y]
+        coords[i] = [crop_origin[0] + x, crop_origin[1] - y]
 
     # 0. Custom ROI: keep only particles inside the drawn rectangle. coords are
     #    already in the same (col, row) space as the displayed frame the ROI was
@@ -516,6 +537,8 @@ def run():
         st.header("Fitting")
         threshold = st.number_input("Threshold", min_value=0, value=2)
         radius_px = st.number_input("Radius (pixels)", min_value=1, value=2)
+        region_mode = st.selectbox("Region", options=aperture_tool.REGION_MODES,
+                                   help=aperture_tool.REGION_HELP)
         use_custom_roi = st.checkbox(
             "Custom region (draw ROI)", value=False,
             help="Keep only particles inside a rectangle you draw on the first "
@@ -578,9 +601,31 @@ def run():
         st.session_state.analyze_clicked = False
 
     if st.session_state.analyze_clicked:
-        # Localize
-        u_data, _ = _process_files(sif_files, region="Mr Beam", threshold=threshold, signal="UCNP")
         full_images = just_read_in(sif_files)
+
+        # Region: the aperture drifts between sessions, so find it on all the
+        # files together and localize inside it; the fixed corner crop is used
+        # when asked for or when no aperture edge is found.
+        aperture_info = _locate_aperture_cached(
+            tuple((uf.name, getattr(uf, "file_id", uf.size)) for uf in sif_files),
+            list(full_images.values()),
+        )
+        aperture_fit = aperture_tool.region_for(aperture_info, region_mode)
+        fit = aperture_fit or {}
+
+        # Localize
+        u_data, _ = _process_files(sif_files, region="Mr Beam", threshold=threshold, signal="UCNP",
+                                   roi=fit.get("roi"), threshold_roi=fit.get("threshold_roi"))
+        if aperture_fit is not None:
+            u_data, _ = aperture_tool.keep_inside(u_data, aperture_fit["circle"])
+        aperture_tool.render_region_check(
+            aperture_info, region_mode, pix_size_um=PIX_SIZE_UM,
+            processed=u_data, fit=aperture_fit, key="spectra_region_check",
+        )
+        crop_origin = (0, aperture_tool.FIXED_CROP_PX)
+        if aperture_info is not None:
+            used_roi = fit.get("roi") or aperture_tool.fixed_roi(aperture_info["shape"])
+            crop_origin = (used_roi[2], aperture_info["shape"][0] - used_roi[0])
 
         # Custom ROI: draw on the first displayed frame; one ROI filters every
         # file. Particles are kept only if they fall inside the rectangle.
@@ -640,7 +685,7 @@ def run():
             df = val["df"]
             coords = _build_filtered_coords(
                 df, calibration, no_dim, remove_overlapping, left_edge_cutoff,
-                roi=custom_roi
+                roi=custom_roi, crop_origin=crop_origin,
             )
             colors = cm.rainbow(np.linspace(0, 1, len(coords.keys())))
 

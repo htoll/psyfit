@@ -10,7 +10,7 @@ from utils import integrate_sif, plot_brightness, plot_histogram
 
 @st.cache_data
 def process_files(uploaded_files, region, threshold=1, signal="UCNP", pix_size_um=0.1, sig_threshold=0.3, min_distance = 5, roi=None,
-                  crowded=False):
+                  crowded=False, threshold_roi=None):
     """
     Processes all uploaded .sif files and returns a dictionary of dataframes
     and images, plus a single combined dataframe for the histogram.
@@ -40,6 +40,7 @@ def process_files(uploaded_files, region, threshold=1, signal="UCNP", pix_size_u
                                                    min_distance = min_distance,
                                                    roi=roi,
                                                    crowded=crowded,
+                                                   threshold_roi=threshold_roi,
                                                     )
                 df["file_stem"] = os.path.splitext(uploaded_file.name)[0]
                 processed_data[uploaded_file.name] = {
