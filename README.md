@@ -27,6 +27,7 @@ get back a figure and a CSV.
 | Brightness (WF) | 2D Gaussian PSF fits on widefield `.sif`, per-particle brightness distributions |
 | Brightness (Conf) | Same for confocal `.dat`/`.tif`, normalized by dwell time and line accumulation |
 | Movie Brightness | Per-frame PSF refitting plus Kalafut-Visscher step detection for single-dye brightness |
+| Blinking | ON/OFF analysis of UCNP movies per particle and channel (duty cycle, brightness while ON, every ON event), with merged, single-particle and spectrum videos |
 | Saturation Series | Brightness against excitation power density, by quadrant |
 
 **Visualization**
@@ -69,6 +70,7 @@ Python 3.11 is what this is developed and tested against.
 
 Movie Brightness is gated off on the hosted deployment (per-frame PSF fitting across a
 full movie is memory-heavy enough to take down a shared instance) and needs a local run.
+Blinking is gated off there too: its movies are several hundred MB each.
 TEM Size Analysis works hosted but should be given one or two images at a time.
 
 ## Layout
@@ -79,6 +81,8 @@ utils.py               Shared SIF I/O, PSF fitting, plotting, step detection
 utilsJFS.py            Confocal .dat parsing helpers
 tools/                 One module per tool, each exposing run()
 tools/crystallography.py   Space-group / d-spacing engine backing FFT Analysis
+tools/blinking_core.py     Photometry and ON/OFF analysis backing Blinking (no Streamlit UI)
+tools/blinking_video.py    Video rendering backing Blinking
 tools/roi.py           Shared interactive rectangle-ROI widget
 .streamlit/config.toml Upload limits and theme
 ```
@@ -99,3 +103,11 @@ blurb, import-failure handling, the diagnostics check) comes from that registry.
   five minutes. Treat it as an estimate, not a measurement.
 - Spectral tools need the paired `saving_info` and `fits` calibration pickles from the same
   acquisition date; a mismatched pair is the usual cause of failed spectrum extraction.
+- Blinking follows the blinking analysis of Mandal et al., Nat. Nanotechnol. 21, 1297 (2026):
+  a frame is ON when it lies more than k (3 to 4) standard deviations above the mean of the
+  trace's lowest intensity level, duty cycle is the fraction of frames ON, and PPS is the
+  mean brightness over the ON frames. Its brightness is an aperture sum minus the local
+  background (not a Gaussian fit), corrected for the light falling outside the aperture.
+  By default a single-frame ON event counts only if it clears twice the threshold margin,
+  because the EMCCD's noise alone puts about 1% of frames above a 3.5 sigma threshold; the
+  frame-by-frame rule of the paper is one setting away.

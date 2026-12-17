@@ -77,6 +77,7 @@ SHORT_TOOL_NAMES = {
     "Brightness (WF)": "Brightness WF",
     "Brightness (Conf)": "Brightness Conf",
     "Movie Brightness": "Movie Bright",
+    "Blinking": "Blinking",
     "Saturation Series": "Sat Series",
     "Confocal Visualization": "Confocal Viz",
     "MSR Analysis": "MSR",
@@ -202,6 +203,21 @@ TOOLS = {
             "emitters in an accumulation image, refits each one in every frame, and applies "
             "Kalafut-Visscher step detection to recover single-dye brightness from "
             "photobleaching steps.",
+    },
+    "Blinking": {
+        "module": "tools.blinking",
+        "entry": "run",
+        "group": "Brightness and intensity",
+        "formats": ".sif movies, plus .pkl calibration for Nikon spectra",
+        "beta": True,
+        "local": "lab server or local only",
+        "blurb":
+            "Measures how UCNPs blink in a .sif movie. Finds every particle, follows its "
+            "intensity frame by frame in each channel, and splits each trace into ON and OFF "
+            "with a threshold above its OFF level (Mandal et al., Nat. Nanotechnol. 2026). "
+            "Reports duty cycle, brightness while ON, time-integrated brightness and every ON "
+            "event per channel, and exports videos: the merged MCL channels, one particle's "
+            "channels side by side, or on the Nikon a particle with its spectrum frame by frame.",
     },
     "Saturation Series": {
         "module": "tools.SaturationSeries",
