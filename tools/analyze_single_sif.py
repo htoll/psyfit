@@ -4,6 +4,7 @@ import io
 from utils import integrate_sif, plot_brightness, plot_histogram, file_uploader_with_clear
 from tools.process_files import process_files
 from tools import roi as roi_tool
+from tools import focus as focus_tool
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -100,6 +101,7 @@ def run():
         st.session_state.analyze_clicked = False
 
     processed_data = None
+    kept_data = None      # processed_data without ignored out-of-focus frames
     image_data_cps = None
 
     with st.sidebar:
@@ -161,6 +163,7 @@ def run():
         if custom_roi is None:
             st.info("Draw a rectangle or enter its coordinates above, then click Analyze.")
 
+    focus_box = st.container()   # focus report, above the results
     brightness_col, hist_col = st.columns([3, 1])
     mime_map = {"svg": "image/svg+xml", "png": "image/png", "jpeg": "image/jpeg"}
 
@@ -176,6 +179,18 @@ def run():
                                                        min_distance = min_distance,
                                                        pix_size_um = pix_size_um,
                                                        roi=custom_roi)
+            # Focus check: frames with wider PSFs than the rest of the upload.
+            # Ignored frames stay viewable but leave the pooled results.
+            with focus_box:
+                ignored_frames = focus_tool.focus_check(
+                    focus_tool.frames_of(processed_data), key="wf_focus",
+                    groups=(focus_tool.by_quadrant(processed_data)
+                            if region == "all" else None),
+                    ignore_help="Leaves their PSFs out of the histogram, heatmap "
+                                "and CSV. The frames can still be viewed.",
+                )
+            kept_data = focus_tool.keep(processed_data, ignored_frames)
+            combined_df = focus_tool.drop_rows(combined_df, ignored_frames, "file_stem")
             if combined_df is not None:
                 roi_tool.stamp_roi(combined_df, custom_roi)
             if mcl_toggle and combined_df is not None and not combined_df.empty:
@@ -231,6 +246,9 @@ def run():
                         fig_image.add_annotation(x=384, y=245, text="NIR", showarrow=False, font=dict(color=nir_ch_color, size=20, weight='bold'))
 
                 with brightness_col:
+                    if selected_file_name in ignored_frames:
+                        st.caption("This frame is out of focus and is ignored in the "
+                                   "histogram and CSV.")
                     if hasattr(fig_image, "savefig"):
                         fig_image.set_size_inches(8, 8)
                         st.pyplot(fig_image, use_container_width=True)
@@ -401,7 +419,7 @@ def run():
     # --- Global Brightness Heatmap (across all SIFs) ---
     if show_heatmap:
         with hist_col:
-            if processed_data:
+            if kept_data:
                 smooth_sigma = st.slider(
                     "Smoothing (σ, px)",
                     min_value=0.0,
@@ -418,7 +436,7 @@ def run():
 
                 try:
                     shape_hint = image_data_cps.shape if isinstance(image_data_cps, np.ndarray) else None
-                    heatmap = build_brightness_heatmap(processed_data, weight_col="brightness_integrated", shape_hint=shape_hint)
+                    heatmap = build_brightness_heatmap(kept_data, weight_col="brightness_integrated", shape_hint=shape_hint)
 
                     if smooth_sigma > 0:
                         if gaussian_filter is not None:

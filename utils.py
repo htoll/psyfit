@@ -112,6 +112,9 @@ def file_uploader_with_clear(label, *, key, clear_label="Clear all",
 
     Pass ``on_clear`` to run extra cleanup (e.g. clearing a cache) when cleared.
     Any other keyword args are forwarded to ``st.file_uploader``.
+
+    A multi-file uploader also warns when the same file name is in the list more
+    than once (see :func:`warn_duplicate_uploads`).
     """
     nonce_key = f"__uploader_nonce_{key}"
     st.session_state.setdefault(nonce_key, 0)
@@ -124,9 +127,44 @@ def file_uploader_with_clear(label, *, key, clear_label="Clear all",
     files = st.file_uploader(
         label, key=f"{key}__{st.session_state[nonce_key]}", **uploader_kwargs
     )
+    warn_duplicate_uploads(files)
     st.button(clear_label, key=f"{key}__clear_btn", on_click=_clear,
               disabled=not files)
     return files
+
+
+def find_duplicate_uploads(files):
+    """Names that appear more than once in a list of uploaded files.
+
+    Returns ``[(name, count, same_size), ...]`` in upload order. Names are compared
+    whole (stem and extension) and case-insensitively, as Windows does. ``same_size``
+    is False when the copies differ in size, i.e. they are different files that only
+    share a name (say, from two folders) rather than one file added twice.
+    """
+    groups = {}
+    for f in files if isinstance(files, (list, tuple)) else []:
+        groups.setdefault(f.name.casefold(), []).append(f)
+    return [(group[0].name, len(group), len({getattr(f, "size", None) for f in group}) == 1)
+            for group in groups.values() if len(group) > 1]
+
+
+def warn_duplicate_uploads(files):
+    """Show a warning under an uploader if any file name was uploaded more than once.
+
+    Streamlit keeps every copy in the list, so a file dropped in twice is analysed
+    twice and counted twice in the pooled results. Returns the duplicates found
+    (see :func:`find_duplicate_uploads`).
+    """
+    dupes = find_duplicate_uploads(files)
+    if dupes:
+        listed = ", ".join(
+            f"`{name}` (×{count}{'' if same_size else ', different sizes'})"
+            for name, count, same_size in dupes)
+        st.warning(
+            f"Uploaded more than once: {listed}. Every copy is analysed, so remove the "
+            "extras (the ✕ next to each file) to avoid repeating data.",
+            icon="⚠️")
+    return dupes
 
 
 def integrate_sif(sif, threshold=1, region='all', signal='UCNP', pix_size_um = 0.1, sig_threshold = 0.3, min_distance = 5, roi=None,

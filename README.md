@@ -84,6 +84,7 @@ tools/crystallography.py   Space-group / d-spacing engine backing FFT Analysis
 tools/blinking_core.py     Photometry and ON/OFF analysis backing Blinking (no Streamlit UI)
 tools/blinking_video.py    Video rendering backing Blinking
 tools/roi.py           Shared interactive rectangle-ROI widget
+tools/focus.py         Shared focus check (per-frame PSF FWHM) used by the PSF-fitting tools
 .streamlit/config.toml Upload limits and theme
 ```
 
@@ -98,6 +99,15 @@ blurb, import-failure handling, the diagnostics check) comes from that registry.
   the summed intensity over the fit subregion minus the fitted background offset.
 - Confocal brightness divides amplitude by dwell time and line accumulation so scans taken
   under different acquisition settings are directly comparable.
+- Focus check: every tool that fits PSFs on several files at once (Brightness WF and Conf,
+  Monomer Estimation, Dye Colocalization, Saturation Series, Batch Convert, Get Spectra)
+  compares the fitted PSF width of each file with the rest of the upload. A file's width is
+  the median FWHM of its PSFs (2.355 x the mean of sigma x and sigma y); files with fewer
+  than 3 PSFs are not judged. A file is flagged as out of focus when it is more than 15%
+  (adjustable) wider than the upload's typical file, and a tick box then leaves the flagged
+  files out of the pooled results. Channels are compared separately (MCL quadrants, UCNP vs
+  dye) and a file is judged on its worst one, since channels do not share a focal plane. The
+  check is relative: an upload that is out of focus throughout is not flagged.
 - Monomer Estimation's concentration figure assumes particles are uniformly distributed
   through a 3 mm PDMS well loaded with 5 uL of 1x PBS and allowed to settle for more than
   five minutes. Treat it as an estimate, not a measurement.

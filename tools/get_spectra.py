@@ -15,6 +15,7 @@ import sys
 import utils
 from tools import roi as roi_tool
 from tools import aperture as aperture_tool
+from tools import focus as focus_tool
 
 
 import sif_parser
@@ -622,6 +623,13 @@ def run():
             aperture_info, region_mode, pix_size_um=PIX_SIZE_UM,
             processed=u_data, fit=aperture_fit, key="spectra_region_check",
         )
+        # Focus check: frames with wider PSFs than the rest of the upload.
+        # Ignored frames are not shown and their spectra are not exported.
+        ignored_frames = focus_tool.focus_check(
+            focus_tool.frames_of(u_data), key="spectra_focus",
+            ignore_help="Leaves them out of the spectra shown below and the CSV.",
+        )
+        u_data = focus_tool.keep(u_data, ignored_frames)
         crop_origin = (0, aperture_tool.FIXED_CROP_PX)
         if aperture_info is not None:
             used_roi = fit.get("roi") or aperture_tool.fixed_roi(aperture_info["shape"])

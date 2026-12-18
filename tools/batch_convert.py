@@ -3,6 +3,7 @@ import os
 import io
 from utils import integrate_sif, plot_brightness, plot_histogram, plot_all_sifs, file_uploader_with_clear
 from tools.process_files import process_files
+from tools import focus as focus_tool
 from matplotlib.colors import LogNorm
 import matplotlib
 import numpy as np
@@ -64,7 +65,7 @@ def run():
         norm = LogNorm() if use_log_norm else None
 
         univ_minmax = st.checkbox("Universal Scaling")
-        if "Convert" not in st.session_state:
+        if "convert" not in st.session_state:
             st.session_state.convert = False
 
         if st.button("Convert"):
@@ -73,8 +74,17 @@ def run():
         if st.session_state.convert and uploaded_files:
             try:
                 processed_data, combined_df = process_files(uploaded_files, region, threshold = threshold, signal = signal)
-                
-                plot_all_sifs(sif_files=uploaded_files, 
+
+                # Focus check: frames with wider PSFs than the rest of the upload.
+                ignored_frames = focus_tool.focus_check(
+                    focus_tool.frames_of(processed_data), key="batch_convert_focus",
+                    groups=(focus_tool.by_quadrant(processed_data)
+                            if region == "all" else None),
+                    ignore_help="Leaves them out of the exported grid.",
+                )
+                files_to_plot = [f for f in uploaded_files if f.name not in ignored_frames]
+
+                plot_all_sifs(sif_files=files_to_plot, 
                             df_dict=processed_data,
                             show_fits=show_fits, 
                             save_format=export_format, 

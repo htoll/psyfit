@@ -17,6 +17,7 @@ import sys
 if "/mnt/data" not in sys.path:
     sys.path.append("/mnt/data")
 import utils
+from tools import focus as focus_tool
 
 PIX_SIZE_UM = 0.1  # fixed
 
@@ -998,6 +999,22 @@ def run():
     u_names = sorted(list(u_data.keys()), key=natural_sort_key)
     d_names = sorted(list(d_data.keys()), key=natural_sort_key)
     pairs = _match_ucnp_dye_files(u_names, d_names, tokens=(ucnp_id, dye_id))
+
+    # Focus check: frames with wider PSFs than the others of their channel. An
+    # ignored frame takes its partner with it, before the channels are registered.
+    channel_of = {**{n: "UCNP" for n in u_data}, **{n: "dye" for n in d_data}}
+    ignored_frames = focus_tool.focus_check(
+        {**focus_tool.frames_of(u_data), **focus_tool.frames_of(d_data)},
+        key="coloc_focus", groups=focus_tool.by_frame(channel_of),
+        ignore_help="Leaves each out-of-focus frame and its partner out of the "
+                    "registration, colocalization and brightness results.",
+    )
+    if ignored_frames:
+        ignored_frames |= {n for pr in pairs if set(pr) & ignored_frames for n in pr}
+        pairs = [pr for pr in pairs if not set(pr) & ignored_frames]
+        u_data = focus_tool.keep(u_data, ignored_frames)
+        d_data = focus_tool.keep(d_data, ignored_frames)
+
     reg_key = (proc_key, tuple(pairs))
     if st.session_state.get("coloc_reg_key") != reg_key:
         st.session_state["coloc_reg"] = _estimate_registration(pairs, u_data, d_data)

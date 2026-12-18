@@ -15,6 +15,7 @@ from utils import (plot_brightness, plot_histogram, fit_brightness_gmm, HWT_aest
 from tools.process_files import process_files
 from tools import roi as roi_tool
 from tools import aperture as aperture_tool
+from tools import focus as focus_tool
 
 CATEGORY_ORDER = ["Monomers", "Dimers", "Trimers", "Multimers"]
 CATEGORY_COLORS = {
@@ -1176,6 +1177,17 @@ def run():
 
     if st.session_state.get("processed"):
         processed_data, combined_df = st.session_state.processed
+        # Focus check: frames with wider PSFs than the rest of the upload.
+        # Ignored frames stay viewable but leave the brightness histogram,
+        # the per-file counts and the concentration estimate.
+        ignored_frames = focus_tool.focus_check(
+            focus_tool.frames_of(processed_data), key="mono_focus",
+            ignore_help="Leaves their PSFs out of the histogram, population "
+                        "breakdown, PSF counts, concentration and CSV. The "
+                        "frames can still be viewed.",
+        )
+        kept_data = focus_tool.keep(processed_data, ignored_frames)
+        combined_df = focus_tool.drop_rows(combined_df, ignored_frames, "file_stem")
         # x_pix / y_pix are relative to the crop, so the CSV records where the
         # crop was: the drawn ROI, or the box around the fitted aperture.
         roi_tool.stamp_roi(combined_df, active_roi if active_roi is not None else aperture_roi)
@@ -1376,7 +1388,7 @@ def run():
                     mime="text/html",
                 )
 
-        processed = st.session_state.processed[0]
+        processed = kept_data
         if processed:
             psf_counts = {os.path.basename(name): len(processed[name]["df"]) for name in processed.keys()}
 

@@ -4,6 +4,7 @@ import io
 from utilsJFS import plot_histogram
 from utils import integrate_sif, plot_brightness, file_uploader_with_clear
 from tools.process_files import process_files
+from tools import focus as focus_tool
 from matplotlib.colors import LogNorm
 import numpy as np
 from scipy.ndimage import gaussian_filter
@@ -348,6 +349,16 @@ def run():
                 summary_df = process_all_quadrants(tuple(uploaded_files), threshold, signal)
 
                 if not summary_df.empty:
+                    # Focus check: frames with wider PSFs than the rest of the
+                    # upload, each quadrant (channel) compared with itself.
+                    ignored_frames = focus_tool.focus_check(
+                        {name: rows for name, rows in summary_df.groupby("filename", sort=False)},
+                        key="saturation_focus",
+                        groups=focus_tool.by_column("quadrant", prefix="quadrant "),
+                        ignore_help="Leaves their PSFs out of the quadrant summary plots.",
+                    )
+                    summary_df = focus_tool.drop_rows(summary_df, ignored_frames, "filename")
+
                     # Plot 1: Brightness vs. Current for all Quads
                     st.markdown("#### Brightness vs. Current by Quadrant")
                     fig_currents = plot_all_quadrant_brightness_vs_current(summary_df)

@@ -12,6 +12,7 @@ import tifffile
 
 from utils import plot_brightness, plot_histogram, file_uploader_with_clear
 from tools import roi as roi_tool
+from tools import focus as focus_tool
 
 def read_tiff_image(file_buffer):
     """
@@ -375,9 +376,19 @@ def run():
 
         progress_bar.empty()
 
+        # Focus check: scans with wider PSFs than the rest of the upload.
+        # Ignored scans stay viewable but leave the pooled results.
+        ignored_frames = focus_tool.focus_check(
+            focus_tool.frames_of(processed_images), key="confocal_focus",
+            frame_word="scan",
+            ignore_help="Leaves their spots out of the totals, histogram and "
+                        "CSV. The scans can still be viewed.",
+        )
+
         # Combine results
         if all_results:
             combined_df = pd.concat(all_results, ignore_index=True)
+            combined_df = focus_tool.drop_rows(combined_df, ignored_frames, "filename")
             roi_tool.stamp_roi(combined_df, custom_roi)
 
             # --- Layout ---
@@ -397,6 +408,9 @@ def run():
                     
                     st.caption(f"Image: {selected_file}")
                     st.caption(f"Params: {p_nm}nm | {p_us}µs | {p_acc} acc | Spots: {len(df)}")
+                    if selected_file in ignored_frames:
+                        st.caption("This scan is out of focus and is ignored in the "
+                                   "totals, histogram and CSV.")
                     
                     # Recalculate um for plotting scale
                     plot_pix_um = p_nm / 1000.0
